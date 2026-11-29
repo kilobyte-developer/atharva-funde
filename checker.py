@@ -65,17 +65,29 @@ STUCK_MIN_HOURS = {
 # this is a real clock problem, not jitter.
 CLOCK_OFFSET_JUMP_S = 300
 
-# Level-shift (apparent recalibration / sensor swap) detection: minimum jump
-# in a channel's daily median to even consider it, and how many following
-# days it must stay shifted by (to rule out a normal multi-day weather swing
-# that happens to straddle a day boundary).
-LEVEL_SHIFT_CHANNELS = {
-    "pressure_hpa": 5.0,
-    "wind_kmh": 3.0,
-    "temp_c": 8.0,
-    "rh_pct": 15.0,
+# Abrupt-offset detection (e.g. an uncalibrated sensor board swap): flags a
+# single 10-min tick whose jump is both far outside this channel's normal
+# tick-to-tick noise (robust z-score) AND bigger than this absolute floor —
+# the floor alone stops a near-constant series (tiny noise) from making
+# everything look like an outlier. Only checked on channels where a sensor
+# swap plausibly shows up as a constant additive offset.
+ABRUPT_OFFSET_CHANNELS = {
+    "pressure_hpa": 3.0,
+    "temp_c": 4.0,
+    "rh_pct": 8.0,
 }
-LEVEL_SHIFT_PERSIST_DAYS = 2
+ABRUPT_OFFSET_Z = 10.0          # multiple of robust (MAD-based) std of diffs
+ABRUPT_OFFSET_WINDOW_DAYS = 3   # pre/post windows used to test persistence
+
+# Variance-regime-change detection (e.g. a replacement sensor with a very
+# different noise/scale character, like S07's anemometer): flags a channel
+# whose day-to-day std ratio (trailing 3 days vs leading 3 days) stays
+# beyond these bounds for several consecutive day-boundaries in a row — a
+# single noisy/calm day is normal weather, a sustained run of them isn't.
+VARIANCE_SHIFT_CHANNELS = ["wind_kmh"]
+VARIANCE_SHIFT_RATIO_LOW = 0.4
+VARIANCE_SHIFT_RATIO_HIGH = 2.5
+VARIANCE_SHIFT_MIN_RUN_DAYS = 3
 
 DATE_FMT = "%Y-%m-%d %H:%M"
 
@@ -170,18 +182,21 @@ def expected_pressure_range(elevation_m):
     return (p0 - PRESSURE_MARGIN_HPA, p0 + PRESSURE_MARGIN_HPA)
 
 
-def contiguous_blocks(timestamps, interval_min):
+def contiguous_blocks(timestamps, interval_min, merge_gap_min=None):
     """Groups a sorted iterable of timestamps into (start, end, count)
-    blocks where consecutive entries are exactly one interval apart."""
+    blocks. Consecutive entries up to merge_gap_min apart (default: one
+    interval, i.e. truly back-to-back) are folded into the same block —
+    useful for a channel that briefly dips back into range and out again
+    during what is really one ongoing incident."""
     ts = sorted(timestamps)
     if not ts:
         return []
-    step = pd.Timedelta(minutes=interval_min)
+    gap = pd.Timedelta(minutes=merge_gap_min if merge_gap_min is not None else interval_min)
     blocks = []
     start = prev = ts[0]
     count = 1
     for t in ts[1:]:
-        if t - prev <= step:
+        if t - prev <= gap:
             prev = t
             count += 1
         else:
@@ -258,38 +273,51 @@ def check_duplicate_timestamps(df, interval_min, channel_cols, clock_fix_windows
     return flags
 
 
+def _out_of_range_mask(df, channel, elevation_m):
+    """Boolean Series, True where channel is outside its physical bounds
+    (elevation-adjusted band for pressure_hpa)."""
+    if channel == "pressure_hpa":
+        lo, hi = expected_pressure_range(elevation_m)
+    elif channel in PHYSICAL_RANGES:
+        lo, hi = PHYSICAL_RANGES[channel]
+    else:
+        return pd.Series(False, index=df.index)
+    s = df[channel]
+    return (s < lo) | (s > hi)
+
+
 def check_out_of_range(df, elevation_m):
     flags = []
-    for channel, (lo, hi) in PHYSICAL_RANGES.items():
+    channels = set(PHYSICAL_RANGES) | {"pressure_hpa"}
+    for channel in channels:
         if channel not in df.columns:
             continue
-        s = df[channel]
-        bad = s[(s < lo) | (s > hi)]
+        bad_mask = _out_of_range_mask(df, channel, elevation_m)
+        bad = df.loc[bad_mask, channel]
         if bad.empty:
             continue
-        for start, end, count in contiguous_blocks(df.loc[bad.index, "timestamp_utc"], 10):
+        if channel == "pressure_hpa":
+            lo, hi = expected_pressure_range(elevation_m)
+            range_note = f"the elevation-adjusted pressure band [{lo:.0f}, {hi:.0f}] hPa"
+        else:
+            lo, hi = PHYSICAL_RANGES[channel]
+            range_note = f"the physical range [{lo}, {hi}]"
+        # Merge breaches that are close together (<=3h apart) into one
+        # incident, even if a reading or two in between briefly fell back
+        # in range — e.g. a saturating/condensing sensor flickering around
+        # its ceiling is one ongoing fault, not dozens of separate ones.
+        for start, end, count in contiguous_blocks(
+                df.loc[bad.index, "timestamp_utc"], 10, merge_gap_min=180):
+            block_bad = bad[(df.loc[bad.index, "timestamp_utc"] >= start) &
+                             (df.loc[bad.index, "timestamp_utc"] <= end)]
             flags.append(dict(
                 channel=channel, start=start, end=end,
                 issue="out-of-range value", action="exclude",
-                note=f"{count} reading(s) outside the physical range "
-                     f"[{lo}, {hi}] for {channel} "
-                     f"(min={bad.min():.1f}, max={bad.max():.1f} in this "
-                     f"block); looks like a sensor error code, not weather.",
+                note=f"{count} reading(s) of {channel} outside "
+                     f"{range_note} between {fmt(start)} and {fmt(end)} "
+                     f"(min={block_bad.min():.1f}, max={block_bad.max():.1f}); "
+                     f"looks like a sensor error code, not weather.",
             ))
-
-    if "pressure_hpa" in df.columns:
-        lo, hi = expected_pressure_range(elevation_m)
-        s = df["pressure_hpa"]
-        bad = s[(s < lo) | (s > hi)]
-        if not bad.empty:
-            for start, end, count in contiguous_blocks(df.loc[bad.index, "timestamp_utc"], 10):
-                flags.append(dict(
-                    channel="pressure_hpa", start=start, end=end,
-                    issue="out-of-range value", action="exclude",
-                    note=f"{count} reading(s) outside the elevation-adjusted "
-                         f"pressure band [{lo:.0f}, {hi:.0f}] hPa "
-                         f"(min={bad.min():.1f}, max={bad.max():.1f}).",
-                ))
     return flags
 
 
@@ -393,67 +421,145 @@ def check_clock_offset(gps_df, interval_min):
     return flags, windows
 
 
-def check_level_shifts(df):
+def _classify_offset(df, channel, tick):
+    """Pre/post 7-day std ratio around a flagged tick: similar spread means
+    a plain additive offset (safe to correct), a big spread change means a
+    different instrument (don't guess at a conversion factor)."""
+    window = int(7 * 24 * 60 / 10)
+    pre = df.loc[df.timestamp_utc < tick, channel].tail(window)
+    post = df.loc[df.timestamp_utc >= tick, channel].head(window)
+    std_ratio = (post.std() / pre.std()) if pre.std() else np.nan
+    offset = post.median() - pre.median()
+    return offset, std_ratio
+
+
+def _in_any_window(tick, windows, buffer_days=1):
+    buf = pd.Timedelta(days=buffer_days)
+    return any((w_start - buf) <= tick <= (w_end + buf) for w_start, w_end in windows)
+
+
+def check_abrupt_offsets(df, interval_min, elevation_m, clock_windows):
+    """Single-tick jumps far outside a channel's normal noise that then
+    persist (don't revert) — the signature of an uncalibrated sensor swap,
+    as opposed to: a transient spike (reverts — excluded below), a jump
+    across a data gap (excluded by requiring a true back-to-back tick), a
+    swing in/out of an already-flagged out-of-range excursion (excluded by
+    masking those values out before differencing), or a jump that's really
+    just the signature of a clock-offset problem already flagged under
+    channel=metadata (excluded by clock_windows)."""
+    step = pd.Timedelta(minutes=interval_min)
+    dt = df.timestamp_utc.diff()
     flags = []
-    for channel, min_jump in LEVEL_SHIFT_CHANNELS.items():
+    window = int(ABRUPT_OFFSET_WINDOW_DAYS * 24 * 60 / interval_min)
+
+    for channel, floor in ABRUPT_OFFSET_CHANNELS.items():
         if channel not in df.columns:
             continue
-        daily = df.set_index("timestamp_utc")[channel].resample("1D").median()
-        if len(daily) < LEVEL_SHIFT_PERSIST_DAYS + 2:
+        clean = df[channel].mask(_out_of_range_mask(df, channel, elevation_m))
+        diffs = clean.diff()
+        valid = dt == step
+        d = diffs[valid]
+        if d.empty:
             continue
-        diffs = daily.diff()
-        for i in range(1, len(daily)):
-            d = diffs.iloc[i]
-            if pd.isna(d) or abs(d) < min_jump:
-                continue
-            look = min(LEVEL_SHIFT_PERSIST_DAYS, len(daily) - i - 1)
-            if look < 1:
-                continue
-            after_level = daily.iloc[i:i + 1 + look].median()
-            before_level = daily.iloc[max(0, i - LEVEL_SHIFT_PERSIST_DAYS):i].median()
-            if abs(after_level - before_level) < min_jump:
-                continue  # reverted — a weather swing, not a sustained shift
+        mad = (d - d.median()).abs().median()
+        robust_std = 1.4826 * mad if mad > 0 else d.std()
+        threshold = max(ABRUPT_OFFSET_Z * robust_std, floor) if robust_std else floor
+        candidates = sorted(d[d.abs() >= threshold].index.tolist())
 
-            boundary = daily.index[i]
-            window = df[(df.timestamp_utc >= boundary - pd.Timedelta(days=1)) &
-                        (df.timestamp_utc <= boundary + pd.Timedelta(days=1))]
-            step = window[channel].diff().abs()
-            if step.notna().any() and step.max() >= min_jump * 0.5:
-                exact_tick = window.timestamp_utc.iloc[step.values.argmax()]
-            else:
-                exact_tick = boundary
+        last_flagged_at = None
+        for idx in candidates:
+            tick = df.timestamp_utc.iloc[idx]
+            if last_flagged_at is not None and (tick - last_flagged_at) <= pd.Timedelta(days=2):
+                continue  # same event as the previous candidate, already handled
+            if _in_any_window(tick, clock_windows):
+                continue  # already explained by a clock-offset flag
+            pre = clean.iloc[max(0, idx - window):idx].median()
+            post = clean.iloc[idx:idx + window].median()
+            jump = diffs.iloc[idx]
+            if pd.isna(pre) or pd.isna(post) or abs(post - pre) < abs(jump) * 0.5:
+                continue  # reverted shortly after — a transient spike, not a shift
+            last_flagged_at = tick
 
-            pre = df.loc[df.timestamp_utc < exact_tick, channel].tail(
-                int(7 * 24 * 60 / 10))
-            post = df.loc[df.timestamp_utc >= exact_tick, channel].head(
-                int(7 * 24 * 60 / 10))
-            std_ratio = (post.std() / pre.std()) if pre.std() else np.nan
-            offset = post.median() - pre.median()
-
+            offset, std_ratio = _classify_offset(df, channel, tick)
             if pd.notna(std_ratio) and 0.4 <= std_ratio <= 2.5:
                 action = "correct"
-                note = (f"{channel} daily median steps by {offset:+.1f} "
-                        f"around {fmt(exact_tick)} and stays there "
-                        f"(spread before/after is similar, ratio "
-                        f"{std_ratio:.2f}) — looks like an additive sensor "
-                        f"offset from a swap/recalibration. Subtract "
-                        f"{offset:+.1f} from {channel} from this point "
-                        f"onward to align with the pre-shift baseline.")
+                note = (f"{channel} jumps by {jump:+.1f} in a single "
+                        f"{interval_min}-min tick at {fmt(tick)} and stays "
+                        f"shifted afterward (spread before/after is similar, "
+                        f"std ratio {std_ratio:.2f}) — consistent with an "
+                        f"uncalibrated sensor swap. Subtract {offset:+.1f} "
+                        f"from {channel} from this point onward to align "
+                        f"with the pre-shift baseline.")
             else:
                 ratio_txt = f"{std_ratio:.2f}" if pd.notna(std_ratio) else "n/a"
-                note = (f"{channel} daily median steps by {offset:+.1f} "
-                        f"around {fmt(exact_tick)} AND the spread changes "
-                        f"a lot too (std ratio {ratio_txt}) — looks like a "
-                        f"different instrument, not just an offset. No "
-                        f"overlap period to derive a conversion factor, so "
-                        f"not auto-corrected.")
                 action = "keep"
+                note = (f"{channel} jumps by {jump:+.1f} in a single "
+                        f"{interval_min}-min tick at {fmt(tick)} and stays "
+                        f"shifted, but the spread also changes a lot (std "
+                        f"ratio {ratio_txt}) — looks like a different "
+                        f"instrument, not just an offset; no overlap period "
+                        f"to derive a conversion factor, so not corrected.")
 
             flags.append(dict(
-                channel=channel, start=exact_tick, end=df.timestamp_utc.max(),
+                channel=channel, start=tick, end=df.timestamp_utc.max(),
                 issue="apparent sensor/calibration change", action=action,
                 note=note,
             ))
+    return flags
+
+
+def check_variance_regime_changes(df, elevation_m, clock_windows):
+    """A channel whose day-to-day spread (not just mean) changes sharply and
+    stays changed for several days running — the signature of a replacement
+    sensor with a different scale/noise character (e.g. a different-brand
+    anemometer), which can't be fixed with a simple additive correction."""
+    flags = []
+    for channel in VARIANCE_SHIFT_CHANNELS:
+        if channel not in df.columns:
+            continue
+        clean = df[channel].mask(_out_of_range_mask(df, channel, elevation_m))
+        daily_std = clean.groupby(df.timestamp_utc.dt.floor("D")).std()
+        n = len(daily_std)
+        if n < 2 * VARIANCE_SHIFT_MIN_RUN_DAYS:
+            continue
+        extreme = []
+        for i in range(3, n - 3):
+            before = daily_std.iloc[i - 3:i].mean()
+            after = daily_std.iloc[i:i + 3].mean()
+            ratio = after / before if before and before > 0 else None
+            extreme.append(ratio is not None and
+                            (ratio <= VARIANCE_SHIFT_RATIO_LOW or
+                             ratio >= VARIANCE_SHIFT_RATIO_HIGH))
+
+        run_start, run_len, best_start, best_len = None, 0, None, 0
+        for i, flag in enumerate(extreme):
+            if flag:
+                if run_len == 0:
+                    run_start = i
+                run_len += 1
+                if run_len > best_len:
+                    best_len, best_start = run_len, run_start
+            else:
+                run_len = 0
+        if best_len < VARIANCE_SHIFT_MIN_RUN_DAYS:
+            continue
+
+        boundary_idx = 3 + best_start
+        before = daily_std.iloc[boundary_idx - 3:boundary_idx].mean()
+        after = daily_std.iloc[boundary_idx:boundary_idx + 3].mean()
+        start = daily_std.index[boundary_idx]
+        if _in_any_window(start, clock_windows):
+            continue  # already explained by a clock-offset flag
+        flags.append(dict(
+            channel=channel, start=start, end=df.timestamp_utc.max(),
+            issue="apparent instrument change (variance shift)", action="keep",
+            note=f"Day-to-day std of {channel} drops/rises sharply at "
+                 f"{fmt(start)} ({before:.1f} -> {after:.1f}) and stays "
+                 f"that way for at least {best_len} consecutive days — "
+                 f"looks like a different sensor with a different scale, "
+                 f"not weather. No overlap period with the old sensor to "
+                 f"derive a conversion factor, so not auto-corrected.",
+        ))
     return flags
 
 
@@ -476,12 +582,21 @@ def run_station(station_id, csv_path, gps_path, meta):
     clock_flags, clock_windows = check_clock_offset(gps_df, interval_min)
 
     all_flags = []
-    all_flags += check_gaps(df, interval_min)
     all_flags += check_duplicate_timestamps(df, interval_min, channel_cols, clock_windows)
-    all_flags += check_out_of_range(df, elevation_m)
-    all_flags += check_stuck_runs(df, interval_min)
+
+    # Everything past this point assumes one row per timestamp — a
+    # duplicated upload (same timestamp twice with identical values) would
+    # otherwise distort run-length/statistics checks downstream. The
+    # duplicate check above already reported it against the raw data; here
+    # we just need a clean series to check everything else against.
+    clean_df = df.drop_duplicates(subset="timestamp_utc", keep="first")
+
+    all_flags += check_gaps(clean_df, interval_min)
+    all_flags += check_out_of_range(clean_df, elevation_m)
+    all_flags += check_stuck_runs(clean_df, interval_min)
     all_flags += clock_flags
-    all_flags += check_level_shifts(df)
+    all_flags += check_abrupt_offsets(clean_df, interval_min, elevation_m, clock_windows)
+    all_flags += check_variance_regime_changes(clean_df, elevation_m, clock_windows)
 
     for flag in all_flags:
         flag["station_id"] = station_id
@@ -522,7 +637,7 @@ def main(argv=None):
         out = out.sort_values(["station_id", "start_utc", "channel"])
     out = out[["station_id", "channel", "start_utc", "end_utc", "issue",
                "action", "note"]]
-    out.to_csv("flags.csv", index=False)
+    out.to_csv("flags.csv", index=False, encoding="utf-8-sig")
     print(f"Wrote {len(out)} flags to flags.csv")
     return 0
 
