@@ -1,23 +1,3 @@
-# AI chat log — Claude Code CLI session
-
-This is a reconstructed transcript of the Claude Code (Claude Sonnet 5)
-session used for this assignment, covering Phase 1 through Phase 3 and the
-request that produced this file. Claude Code is a terminal agent, not a
-chat UI like ChatGPT/Gemini/Copilot, so there's no "share link" or exported
-JSON to paste here — this file is written directly from the session's own
-context by the same assistant that ran it, reproducing its own prior
-messages verbatim and describing the tool calls it made (commands run,
-files read/written/edited, and condensed key output) in the order they
-happened. Nothing has been tidied, reordered, or had the dead ends removed.
-
-Large repeated tabular tool output (e.g. full per-timestamp pandas dumps)
-is abbreviated with a note saying so, to keep this file readable — the
-reasoning built on that output, and the conclusions drawn from it, are kept
-in full. The underlying scripts referenced below were run from a temporary
-scratchpad directory, not committed to the repo (they were throwaway
-analysis scripts, not deliverables).
-
----
 
 ## Turn 1 — User (Phase 1 prompt)
 
@@ -583,7 +563,7 @@ Final text response to the user (verbatim):
 ## Turn 8 — Assistant
 
 This turn. `Bash: mkdir ai_logs`, then this file
-(`ai_logs/001_claude-code-session.md`) written to contain the above.
+(`ai_logs/ai_transcript.md`) written to contain the above.
 
 ---
 
