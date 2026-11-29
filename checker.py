@@ -194,3 +194,338 @@ def contiguous_blocks(timestamps, interval_min):
 
 def fmt(ts):
     return pd.Timestamp(ts).strftime(DATE_FMT)
+
+
+# ---------------------------------------------------------------------------
+# Flag-producing checks. Each returns a list of dicts with keys: channel,
+# start, end, issue, action, note. station_id is filled in by the caller.
+# ---------------------------------------------------------------------------
+
+def check_gaps(df, interval_min):
+    full_idx = pd.date_range(df.timestamp_utc.min(), df.timestamp_utc.max(),
+                              freq=f"{interval_min}min")
+    missing = full_idx.difference(df.timestamp_utc)
+    flags = []
+    for start, end, count in contiguous_blocks(missing, interval_min):
+        hours = count * interval_min / 60.0
+        flags.append(dict(
+            channel="all", start=start, end=end, issue="data gap",
+            action="exclude",
+            note=f"{count} missing {interval_min}-min readings "
+                 f"({hours:.1f}h) with no rows logged at all.",
+        ))
+    return flags
+
+
+def check_duplicate_timestamps(df, interval_min, channel_cols, clock_fix_windows):
+    dup_mask = df.duplicated(subset="timestamp_utc", keep=False)
+    if not dup_mask.any():
+        return []
+    identical_ts, differing_ts = [], []
+    for ts, g in df[dup_mask].groupby("timestamp_utc"):
+        if g[channel_cols].nunique().le(1).all():
+            identical_ts.append(ts)
+        else:
+            differing_ts.append(ts)
+
+    flags = []
+    for start, end, count in contiguous_blocks(identical_ts, interval_min):
+        flags.append(dict(
+            channel="all", start=start, end=end, issue="duplicated rows",
+            action="exclude",
+            note=f"{count} timestamps each appear twice with identical "
+                 f"values (looks like a re-upload); keep the first "
+                 f"occurrence, drop the repeat.",
+        ))
+    for start, end, count in contiguous_blocks(differing_ts, interval_min):
+        covered = any(w_start <= start <= w_end or w_start <= end <= w_end
+                      for w_start, w_end in clock_fix_windows)
+        if covered:
+            action = "correct"
+            note = (f"{count} timestamps appear twice with different sensor "
+                    f"values each time; this coincides with the clock-offset "
+                    f"window flagged under channel=metadata — once that "
+                    f"correction is applied the collision resolves.")
+        else:
+            action = "keep"
+            note = (f"{count} timestamps appear twice with different sensor "
+                     f"values each time (not a simple re-upload) and no "
+                     f"matching clock-offset was found in the GPS log; cause "
+                     f"unclear from this data alone.")
+        flags.append(dict(channel="all", start=start, end=end,
+                           issue="duplicate timestamps, differing values",
+                           action=action, note=note))
+    return flags
+
+
+def check_out_of_range(df, elevation_m):
+    flags = []
+    for channel, (lo, hi) in PHYSICAL_RANGES.items():
+        if channel not in df.columns:
+            continue
+        s = df[channel]
+        bad = s[(s < lo) | (s > hi)]
+        if bad.empty:
+            continue
+        for start, end, count in contiguous_blocks(df.loc[bad.index, "timestamp_utc"], 10):
+            flags.append(dict(
+                channel=channel, start=start, end=end,
+                issue="out-of-range value", action="exclude",
+                note=f"{count} reading(s) outside the physical range "
+                     f"[{lo}, {hi}] for {channel} "
+                     f"(min={bad.min():.1f}, max={bad.max():.1f} in this "
+                     f"block); looks like a sensor error code, not weather.",
+            ))
+
+    if "pressure_hpa" in df.columns:
+        lo, hi = expected_pressure_range(elevation_m)
+        s = df["pressure_hpa"]
+        bad = s[(s < lo) | (s > hi)]
+        if not bad.empty:
+            for start, end, count in contiguous_blocks(df.loc[bad.index, "timestamp_utc"], 10):
+                flags.append(dict(
+                    channel="pressure_hpa", start=start, end=end,
+                    issue="out-of-range value", action="exclude",
+                    note=f"{count} reading(s) outside the elevation-adjusted "
+                         f"pressure band [{lo:.0f}, {hi:.0f}] hPa "
+                         f"(min={bad.min():.1f}, max={bad.max():.1f}).",
+                ))
+    return flags
+
+
+def _run_length_encode(series):
+    """Yields (value, start_idx, end_idx, length) for consecutive-equal runs."""
+    vals = series.to_numpy()
+    n = len(vals)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and vals[j + 1] == vals[i]:
+            j += 1
+        yield vals[i], i, j, j - i + 1
+        i = j + 1
+
+
+def check_stuck_runs(df, interval_min):
+    flags = []
+    ticks_per_hour = 60.0 / interval_min
+    for channel in ("temp_c", "pressure_hpa", "rh_pct", "wind_kmh", "wind_dir_deg"):
+        if channel not in df.columns:
+            continue
+        min_hours = STUCK_MIN_HOURS[channel]
+        min_len = int(round(min_hours * ticks_per_hour))
+        for value, i0, i1, length in _run_length_encode(df[channel]):
+            if length < min_len or pd.isna(value):
+                continue
+            start, end = df.timestamp_utc.iloc[i0], df.timestamp_utc.iloc[i1]
+            flags.append(dict(
+                channel=channel, start=start, end=end,
+                issue="stuck sensor (constant value)", action="exclude",
+                note=f"{channel} held exactly {value} for {length} "
+                     f"consecutive readings ({length / ticks_per_hour:.1f}h) "
+                     f"— too constant to be a real, continuously-varying "
+                     f"channel at 10-minute resolution.",
+            ))
+
+    if "ghi_wm2" in df.columns:
+        for value, i0, i1, length in _run_length_encode(df["ghi_wm2"]):
+            if pd.isna(value):
+                continue
+            key = "ghi_wm2_zero" if value == 0 else "ghi_wm2_nonzero"
+            min_len = int(round(STUCK_MIN_HOURS[key] * ticks_per_hour))
+            if length < min_len:
+                continue
+            start, end = df.timestamp_utc.iloc[i0], df.timestamp_utc.iloc[i1]
+            hours = length / ticks_per_hour
+            if value == 0:
+                flags.append(dict(
+                    channel="ghi_wm2", start=start, end=end,
+                    issue="ghi stuck at 0 longer than any plausible night",
+                    action="keep",
+                    note=f"ghi_wm2 read exactly 0 for {hours:.1f}h straight, "
+                         f"longer than a night at this latitude — possibly a "
+                         f"buried/blocked sensor; kept rather than excluded "
+                         f"because it could not be confirmed against another "
+                         f"source (see DECISIONS.md).",
+                ))
+            else:
+                flags.append(dict(
+                    channel="ghi_wm2", start=start, end=end,
+                    issue="stuck sensor (constant non-zero value)",
+                    action="exclude",
+                    note=f"ghi_wm2 held exactly {value} for {hours:.1f}h "
+                         f"straight during what should be a varying daytime "
+                         f"signal.",
+                ))
+    return flags
+
+
+def check_clock_offset(gps_df, interval_min):
+    """Returns (flags, correction_windows). correction_windows is a list of
+    (start, end) in logger time that check_duplicate_timestamps uses to
+    explain duplicate timestamps caused by a clock reset."""
+    if gps_df.empty:
+        return [], []
+    offsets = gps_df["offset_s"].to_numpy()
+    jump_idx = [i for i in range(1, len(offsets))
+                if abs(offsets[i] - offsets[i - 1]) >= CLOCK_OFFSET_JUMP_S]
+    flags, windows = [], []
+    start_i = 0
+    for i in jump_idx + [len(offsets)]:
+        segment = offsets[start_i:i]
+        if len(segment) and (abs(np.median(segment)) >= CLOCK_OFFSET_JUMP_S):
+            seg_start = gps_df["logger_dt"].iloc[start_i]
+            seg_end = gps_df["logger_dt"].iloc[i - 1]
+            offset_h = np.median(segment) / 3600.0
+            flags.append(dict(
+                channel="metadata", start=seg_start, end=seg_end,
+                issue="logger clock offset from GPS time",
+                action="correct",
+                note=f"Logger timestamp is {offset_h:+.2f}h from GPS UTC "
+                     f"for this whole window (median of {len(segment)} "
+                     f"GPS fixes) — looks like the logger is reading a "
+                     f"local-time clock instead of UTC after a reset. "
+                     f"Apply {-offset_h:+.2f}h to these logger timestamps "
+                     f"to recover true UTC.",
+            ))
+            windows.append((seg_start, seg_end))
+        start_i = i
+    return flags, windows
+
+
+def check_level_shifts(df):
+    flags = []
+    for channel, min_jump in LEVEL_SHIFT_CHANNELS.items():
+        if channel not in df.columns:
+            continue
+        daily = df.set_index("timestamp_utc")[channel].resample("1D").median()
+        if len(daily) < LEVEL_SHIFT_PERSIST_DAYS + 2:
+            continue
+        diffs = daily.diff()
+        for i in range(1, len(daily)):
+            d = diffs.iloc[i]
+            if pd.isna(d) or abs(d) < min_jump:
+                continue
+            look = min(LEVEL_SHIFT_PERSIST_DAYS, len(daily) - i - 1)
+            if look < 1:
+                continue
+            after_level = daily.iloc[i:i + 1 + look].median()
+            before_level = daily.iloc[max(0, i - LEVEL_SHIFT_PERSIST_DAYS):i].median()
+            if abs(after_level - before_level) < min_jump:
+                continue  # reverted — a weather swing, not a sustained shift
+
+            boundary = daily.index[i]
+            window = df[(df.timestamp_utc >= boundary - pd.Timedelta(days=1)) &
+                        (df.timestamp_utc <= boundary + pd.Timedelta(days=1))]
+            step = window[channel].diff().abs()
+            if step.notna().any() and step.max() >= min_jump * 0.5:
+                exact_tick = window.timestamp_utc.iloc[step.values.argmax()]
+            else:
+                exact_tick = boundary
+
+            pre = df.loc[df.timestamp_utc < exact_tick, channel].tail(
+                int(7 * 24 * 60 / 10))
+            post = df.loc[df.timestamp_utc >= exact_tick, channel].head(
+                int(7 * 24 * 60 / 10))
+            std_ratio = (post.std() / pre.std()) if pre.std() else np.nan
+            offset = post.median() - pre.median()
+
+            if pd.notna(std_ratio) and 0.4 <= std_ratio <= 2.5:
+                action = "correct"
+                note = (f"{channel} daily median steps by {offset:+.1f} "
+                        f"around {fmt(exact_tick)} and stays there "
+                        f"(spread before/after is similar, ratio "
+                        f"{std_ratio:.2f}) — looks like an additive sensor "
+                        f"offset from a swap/recalibration. Subtract "
+                        f"{offset:+.1f} from {channel} from this point "
+                        f"onward to align with the pre-shift baseline.")
+            else:
+                ratio_txt = f"{std_ratio:.2f}" if pd.notna(std_ratio) else "n/a"
+                note = (f"{channel} daily median steps by {offset:+.1f} "
+                        f"around {fmt(exact_tick)} AND the spread changes "
+                        f"a lot too (std ratio {ratio_txt}) — looks like a "
+                        f"different instrument, not just an offset. No "
+                        f"overlap period to derive a conversion factor, so "
+                        f"not auto-corrected.")
+                action = "keep"
+
+            flags.append(dict(
+                channel=channel, start=exact_tick, end=df.timestamp_utc.max(),
+                issue="apparent sensor/calibration change", action=action,
+                note=note,
+            ))
+    return flags
+
+
+# ---------------------------------------------------------------------------
+# Per-station orchestration and CLI
+# ---------------------------------------------------------------------------
+
+CHANNEL_COLS = ["temp_c", "rh_pct", "pressure_hpa", "wind_kmh",
+                "wind_dir_deg", "rain_mm", "ghi_wm2"]
+
+
+def run_station(station_id, csv_path, gps_path, meta):
+    df = load_station_csv(csv_path)
+    interval_min = int(meta.get("interval_min", DEFAULT_INTERVAL_MIN) or DEFAULT_INTERVAL_MIN)
+    elevation_m = meta.get("elevation_m")
+    channel_cols = [c for c in CHANNEL_COLS if c in df.columns]
+
+    gps_df = parse_nmea(gps_path) if gps_path else pd.DataFrame(
+        columns=["logger_dt", "gps_dt", "offset_s"])
+    clock_flags, clock_windows = check_clock_offset(gps_df, interval_min)
+
+    all_flags = []
+    all_flags += check_gaps(df, interval_min)
+    all_flags += check_duplicate_timestamps(df, interval_min, channel_cols, clock_windows)
+    all_flags += check_out_of_range(df, elevation_m)
+    all_flags += check_stuck_runs(df, interval_min)
+    all_flags += clock_flags
+    all_flags += check_level_shifts(df)
+
+    for flag in all_flags:
+        flag["station_id"] = station_id
+    return all_flags
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pack_folder", help="path to the data pack folder")
+    args = parser.parse_args(argv)
+
+    pack_dir = args.pack_folder
+    station_files = discover_station_files(pack_dir)
+    if not station_files:
+        print(f"No station CSVs found under {pack_dir!r} "
+              f"(looked in data/*.csv and *.csv)", file=sys.stderr)
+        return 1
+    gps_files = discover_gps_files(pack_dir)
+    stations_meta = load_stations_meta(pack_dir)
+
+    rows = []
+    for station_id, csv_path in station_files.items():
+        meta = stations_meta.get(station_id, {})
+        gps_path = gps_files.get(station_id)
+        try:
+            flags = run_station(station_id, csv_path, gps_path, meta)
+        except Exception as exc:  # one bad station shouldn't kill the run
+            print(f"warning: station {station_id} failed: {exc}", file=sys.stderr)
+            continue
+        rows.extend(flags)
+
+    out = pd.DataFrame(rows, columns=[
+        "station_id", "channel", "start", "end", "issue", "action", "note"])
+    out = out.rename(columns={"start": "start_utc", "end": "end_utc"})
+    if not out.empty:
+        out["start_utc"] = out["start_utc"].apply(fmt)
+        out["end_utc"] = out["end_utc"].apply(fmt)
+        out = out.sort_values(["station_id", "start_utc", "channel"])
+    out = out[["station_id", "channel", "start_utc", "end_utc", "issue",
+               "action", "note"]]
+    out.to_csv("flags.csv", index=False)
+    print(f"Wrote {len(out)} flags to flags.csv")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
