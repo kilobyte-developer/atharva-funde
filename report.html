@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Ridgeline Network — Spring Health Check</title>
+<meta name="description" content="Station-by-station data health report for the Ridgeline weather network coordinator.">
+<style>
+  :root {
+    --ink: #1a2233;
+    --ink-soft: #4a5468;
+    --paper: #fbfaf7;
+    --line: #d9d4c8;
+    --accent: #b0233a;
+    --good: #2f7d4f;
+    --good-bg: #eaf3ec;
+    --fix: #9a6b12;
+    --fix-bg: #fbf1dd;
+    --bad: #b0233a;
+    --bad-bg: #fbeaec;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: #e8e5dd;
+    color: var(--ink);
+    font-family: "Segoe UI", ui-sans-serif, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .page {
+    width: 210mm;
+    min-height: 297mm;
+    margin: 10mm auto;
+    background: var(--paper);
+    padding: 14mm 16mm;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.18);
+  }
+  header.masthead {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    border-bottom: 3px solid var(--ink);
+    padding-bottom: 8px;
+    margin-bottom: 4px;
+  }
+  header.masthead .brand {
+    font-size: 11px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--ink-soft);
+  }
+  header.masthead .brand strong { color: var(--accent); }
+  header.masthead .date {
+    font-size: 11px;
+    color: var(--ink-soft);
+    text-align: right;
+  }
+  h1 {
+    font-size: 22px;
+    margin: 10px 0 2px 0;
+    letter-spacing: -0.01em;
+  }
+  .subhead {
+    font-size: 12.5px;
+    color: var(--ink-soft);
+    margin: 0 0 14px 0;
+    max-width: 92%;
+  }
+  .two-up {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10mm;
+    margin-bottom: 14px;
+  }
+  .verdict {
+    border: 1px solid var(--line);
+    border-top: 4px solid var(--ink);
+    padding: 10px 12px;
+    background: #fff;
+  }
+  .verdict h2 {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin: 0 0 6px 0;
+    color: var(--ink-soft);
+  }
+  .verdict p { margin: 0 0 6px 0; }
+  .verdict .answer {
+    font-size: 15px;
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+  .verdict .answer .station {
+    color: var(--accent);
+  }
+  table.stations {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.3px;
+    margin-bottom: 12px;
+  }
+  table.stations caption {
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ink-soft);
+    margin-bottom: 6px;
+    caption-side: top;
+  }
+  table.stations th {
+    text-align: left;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--ink-soft);
+    border-bottom: 1.5px solid var(--ink);
+    padding: 4px 6px;
+  }
+  table.stations td {
+    padding: 5px 6px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  table.stations tr:last-child td { border-bottom: 1.5px solid var(--ink); }
+  td.station { font-weight: 700; white-space: nowrap; }
+  .badge {
+    display: inline-block;
+    padding: 1px 7px;
+    border-radius: 3px;
+    font-size: 9.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+  .badge.good { background: var(--good-bg); color: var(--good); }
+  .badge.fix  { background: var(--fix-bg); color: var(--fix); }
+  .badge.bad  { background: var(--bad-bg); color: var(--bad); }
+  .note-col { color: var(--ink-soft); }
+  .visit-box {
+    border: 1.5px solid var(--accent);
+    background: #fff;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+  }
+  .visit-box h2 {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    margin: 0 0 6px 0;
+    color: var(--accent);
+  }
+  .visit-box ol {
+    margin: 6px 0 0 18px;
+    padding: 0;
+  }
+  .visit-box li { margin-bottom: 3px; }
+  .visit-box .why {
+    margin-top: 8px;
+    font-size: 11.5px;
+    color: var(--ink-soft);
+    border-top: 1px dashed var(--line);
+    padding-top: 6px;
+  }
+  footer {
+    font-size: 10px;
+    color: var(--ink-soft);
+    border-top: 1px solid var(--line);
+    padding-top: 6px;
+    margin-top: 10px;
+    display: flex;
+    justify-content: space-between;
+  }
+  h2.section {
+    font-size: 13px;
+    margin: 16px 0 6px 0;
+    padding-bottom: 3px;
+    border-bottom: 1px solid var(--line);
+  }
+  @media print {
+    html, body { background: #fff; }
+    .page {
+      width: auto; min-height: 0; margin: 0; padding: 12mm 14mm;
+      box-shadow: none;
+    }
+    @page { size: A4; margin: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="masthead">
+    <div class="brand"><strong>Ridgeline</strong> Weather Network — Spring Health Check</div>
+    <div class="date">Six-week review: 2025-03-01 to 2025-04-11<br>Prepared for the network coordinator</div>
+  </header>
+
+  <h1>What's safe to use, and where to send the technician next week</h1>
+  <p class="subhead">
+    All 8 stations checked against their own data, their GPS clock logs, and the
+    maintenance notebook. Full evidence for every line below is in
+    <code>flags.csv</code>; this page is the two things you actually need to decide.
+  </p>
+
+  <div class="two-up">
+    <div class="verdict">
+      <h2>Q1 — Good enough for the spring summary?</h2>
+      <p class="answer">Yes — <span class="station">7 of 8</span> stations, fully.</p>
+      <p>Apply two small, fully-worked-out software fixes (S02, S06 below), drop a
+      handful of specific bad windows (S03, S05, S08 below), and the rest of every
+      channel at every station is solid. The one exception is wind speed at
+      <strong>S07</strong>, which hasn't been checked against anything since its
+      sensor was swapped — leave that one channel out until it has been.</p>
+    </div>
+    <div class="verdict">
+      <h2>Q2 — Where does the technician go next week?</h2>
+      <p class="answer"><span class="station">S07</span> — Riverbend Farm.</p>
+      <p>To field-check the new anemometer. It's the only open problem a visit can
+      actually close in an hour — everything else is either already fixed in
+      software or not something a field visit resolves quickly. Checklist at
+      the bottom of this page.</p>
+    </div>
+  </div>
+
+  <table class="stations">
+    <caption>Station-by-station verdict</caption>
+    <thead>
+      <tr><th>Station</th><th>Status</th><th>What to do before using it</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td class="station">S01 — Saddle Ridge Hut</td>
+        <td><span class="badge good">Clean</span></td>
+        <td class="note-col">Nothing. No faults found anywhere in the 6 weeks.</td>
+      </tr>
+      <tr>
+        <td class="station">S02 — North Mesa School</td>
+        <td><span class="badge fix">Fix, then clean</span></td>
+        <td class="note-col">Pressure board was swapped uncalibrated on 2025-03-21.
+        Subtract 11.8 hPa from <code>pressure_hpa</code> from 17:20 that day onward
+        (constant offset, confirmed by checking the reading stayed just as
+        steady before and after — a real recalibration, not a new fault).</td>
+      </tr>
+      <tr>
+        <td class="station">S03 — Valley Library</td>
+        <td><span class="badge fix">Drop 5 spots, then clean</span></td>
+        <td class="note-col">A failing temperature sensor threw 4 one-off error
+        codes (exactly −40.0°C or 85.0°C — a sensor's own clamp values, not
+        weather) and froze solid at 6.5°C for 80 hours (Mar 18–21). Drop those;
+        the rest of <code>temp_c</code> and every other channel is fine.</td>
+      </tr>
+      <tr>
+        <td class="station">S04 — Foothills Community Garden</td>
+        <td><span class="badge good">Clean, 2 watch-items</span></td>
+        <td class="note-col">Fence/post repainted white near the shield (Mar 15) —
+        checked for a reflected-heat bias, found none bigger than normal
+        day-to-day noise, so nothing dropped. Rain gauge had a bird's nest in
+        the funnel until Apr 2 — rain before that date may be a silent
+        undercount; no way to size it from this data alone.</td>
+      </tr>
+      <tr>
+        <td class="station">S05 — Eastside Rec Centre</td>
+        <td><span class="badge fix">Drop one window, then clean</span></td>
+        <td class="note-col">Humidity sensor saturated past 100% (condensation),
+        worst Mar 7 12:10 – Mar 11 00:00, with three short repeats later. Drop
+        <code>rh_pct</code> for those windows; every other channel is fine
+        throughout.</td>
+      </tr>
+      <tr>
+        <td class="station">S06 — South Hills Fire Station</td>
+        <td><span class="badge fix">Fix, then clean</span></td>
+        <td class="note-col">Battery reboot on 2025-03-24 left the logger writing
+        local time instead of UTC. Add 6 hours to every timestamp from 11:00
+        that day to the end of the file (confirmed independently against this
+        station's own GPS log — not a guess).</td>
+      </tr>
+      <tr>
+        <td class="station">S07 — Riverbend Farm</td>
+        <td><span class="badge bad">Wind unusable</span></td>
+        <td class="note-col">New anemometer (different brand, fitted Mar 26) reads
+        roughly 5x lower with no overlap period against the old one — no safe
+        way to convert. Leave <code>wind_kmh</code> out of the summary from
+        Mar 26 onward until it's field-checked (see visit, right). Every other
+        channel at S07 is fine.</td>
+      </tr>
+      <tr>
+        <td class="station">S08 — Plains Grange Hall</td>
+        <td><span class="badge fix">Drop 1 copy + 1 gap</span></td>
+        <td class="note-col">SIM lapse left a real 35.7h gap (Mar 16 14:00 – Mar 18
+        01:30) — nothing to fill in, just don't assume continuity across it.
+        2025-04-05 was uploaded twice; keep the first copy, drop the repeat.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="visit-box">
+    <h2>The technician's one hour at S07 — Riverbend Farm</h2>
+    <ol>
+      <li><strong>Check first:</strong> confirm the new anemometer's mounting and
+      orientation, and note its model/serial against what's on file — "different
+      brand, same port" could also mean the direction sensor is offset, not just
+      the speed reading.</li>
+      <li>Set up a handheld reference anemometer alongside the station's unit.</li>
+      <li>Log paired readings for ~45 minutes, covering as wide a range of wind
+      speeds as the hour allows (a lull and a gust, not just one steady spell).</li>
+      <li>Bring the readings back — if they scale consistently, we can correct the
+      whole record from Mar 26 onward in software and stop losing wind data;
+      if not, the unit needs replacing rather than correcting.</li>
+    </ol>
+    <p class="why"><strong>Why S07 and not S05 (humidity, the next most-affected
+    station):</strong> S05's sensor looks like it needs a physical clean or part
+    swap, which the volunteer kit may not have on hand — a visit might not
+    resolve it inside an hour. S07 only needs comparison readings, something any
+    technician can do with a borrowed handheld unit, and it fully closes an
+    otherwise-permanent gap in the record.</p>
+  </div>
+
+  <footer>
+    <span>Full evidence, exact timestamps and one-sentence justification for
+    every line above: <code>flags.csv</code> in this repository.</span>
+    <span>Ridgeline Weather Network</span>
+  </footer>
+
+</div>
+</body>
+</html>
