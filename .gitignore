@@ -1,0 +1,13 @@
+# Data pack: assignment says not to commit or share it
+ridgeline_data_pack*/
+*.nmea
+
+# Assignment brief PDF (not a deliverable)
+Aeron-AI-Research-Engineer-Intern-AssignmentNew.pdf
+
+# scratch / fake packs used to stress-test genericity
+fake_pack*/
+/tmp_*/
+
+__pycache__/
+*.pyc
