@@ -1,7 +1,10 @@
-Atharva Funde
-atharvafunde26@gmail.com
-Video Link: https://drive.google.com/file/d/1W_gcO4ChLCHfcnJkk8pZjaJAzPSpbUzM/view?usp=sharing
-Run: python checker.py path/to/ridgeline_data_pack
+# Atharva Funde
+
+ atharvafunde26@gmail.com
+
+ Video Link: https://drive.google.com/file/d/1W_gcO4ChLCHfcnJkk8pZjaJAzPSpbUzM/view?usp=sharing
+
+ Run: python checker.py path/to/ridgeline_data_pack
 
 # Ridgeline Weather Network — data checker
 
